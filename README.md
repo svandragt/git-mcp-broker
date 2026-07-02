@@ -46,7 +46,8 @@ directory generally doesn't need it.
 
 Wiring the broker into an actual Workshop (tunnel interface, MCP
 registration inside the sandbox) is a separate, Workshop-specific step —
-see the `workshop-git-broker` Claude Code skill.
+see the [`workshop-git-broker`](skills/workshop-git-broker/SKILL.md) Claude
+Code skill.
 
 ## Negative checks `verify` runs
 
