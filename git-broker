@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""CLI wrapper around git-mcp-host.
+
+Two jobs: manage the broker's systemd lifecycle (start/stop/status, picking
+a free port), and talk to a running broker over its MCP streamable-HTTP
+endpoint (raw tool calls, plus a verify check) without needing node or a
+Claude Code agent involved. Stdlib only.
+"""
+
+import argparse
+import json
+import re
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+GIT_MCP_HOST = Path(__file__).resolve().parent / "git-mcp-host"
+UNIT_PREFIX = "git-mcp-"
+STATE_DIR = Path.home() / ".local" / "state" / "git-mcp-broker"
+
+
+def sanitize_name(name: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_.-]+", "-", name).strip("-") or "project"
+
+
+def unit_name(name: str) -> str:
+    return f"{UNIT_PREFIX}{name}"
+
+
+def state_file(name: str) -> Path:
+    return STATE_DIR / f"{name}.json"
+
+
+def load_state(name: str) -> dict | None:
+    f = state_file(name)
+    if not f.exists():
+        return None
+    try:
+        return json.loads(f.read_text())
+    except json.JSONDecodeError:
+        return None
+
+
+def save_state(name: str, data: dict) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    state_file(name).write_text(json.dumps(data))
+
+
+def port_free(port: int, host: str = "127.0.0.1") -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        return s.connect_ex((host, port)) != 0
+
+
+def pick_port(preferred: int, explicit: bool) -> int:
+    if explicit:
+        if not port_free(preferred):
+            sys.exit(f"port {preferred} is already in use")
+        return preferred
+    port = preferred
+    for _ in range(50):
+        if port_free(port):
+            return port
+        port += 1
+    sys.exit("could not find a free port near the preferred one")
+
+
+def systemctl(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True)
+
+
+def unit_active(unit: str) -> bool:
+    r = systemctl("is-active", f"{unit}.service")
+    return r.stdout.strip() == "active"
+
+
+def http_status(url: str, timeout: float = 3.0) -> int | None:
+    try:
+        urllib.request.urlopen(urllib.request.Request(url, method="GET"), timeout=timeout)
+        return 200
+    except urllib.error.HTTPError as e:
+        return e.code
+    except OSError:
+        return None
+
+
+# --- MCP streamable-HTTP client -------------------------------------------------
+
+def mcp_rpc(base_url: str, method: str, params: dict, session_id: str | None):
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+    if session_id:
+        headers["Mcp-Session-Id"] = session_id
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+    req = urllib.request.Request(base_url, data=body, headers=headers, method="POST")
+    try:
+        resp = urllib.request.urlopen(req, timeout=10)
+        status, new_session, raw = resp.status, resp.headers.get("Mcp-Session-Id"), resp.read().decode(errors="replace")
+        ctype = resp.headers.get("Content-Type", "")
+    except urllib.error.HTTPError as e:
+        status, new_session, raw = e.code, e.headers.get("Mcp-Session-Id"), e.read().decode(errors="replace")
+        ctype = e.headers.get("Content-Type", "")
+
+    if "text/event-stream" in ctype:
+        parsed = [json.loads(l[len("data: "):]) for l in raw.splitlines() if l.startswith("data: ")]
+        payload = parsed[-1] if parsed else raw
+    else:
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            payload = raw
+    return status, new_session, payload
+
+
+def mcp_session(base_url: str) -> str | None:
+    _, session_id, _ = mcp_rpc(
+        base_url,
+        "initialize",
+        {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "git-broker-ctl", "version": "0.1"}},
+        None,
+    )
+    return session_id
+
+
+def is_tool_error(payload) -> bool:
+    return isinstance(payload, dict) and bool(payload.get("result", {}).get("isError"))
+
+
+# --- subcommands -----------------------------------------------------------------
+
+def cmd_start(args: argparse.Namespace) -> None:
+    project_dir = Path(args.project_dir or ".").resolve()
+    if not GIT_MCP_HOST.exists():
+        sys.exit(f"{GIT_MCP_HOST} not found — copy it from the workshop-git-broker skill first")
+
+    r = subprocess.run(["git", "-C", str(project_dir), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if r.returncode != 0 or Path(r.stdout.strip()).resolve() != project_dir:
+        sys.exit(f"{project_dir} is not the top level of a git repo — the broker requires repo root")
+
+    name = sanitize_name(args.name or project_dir.name)
+    unit = unit_name(name)
+
+    if unit_active(unit):
+        existing = load_state(name)
+        if not args.force:
+            port = existing["port"] if existing else "?"
+            print(f"{unit}.service is already active on port {port} — not starting a second instance")
+            print(f"pass --force to restart, or run 'stop {name}' first")
+            return
+        systemctl("stop", f"{unit}.service")
+
+    port = pick_port(args.port if args.port is not None else 3015, explicit=args.port is not None)
+
+    r = subprocess.run(
+        ["systemd-run", "--user", "--collect", f"--unit={unit}", str(GIT_MCP_HOST), str(project_dir), "--port", str(port)],
+        capture_output=True, text=True,
+    )
+    if r.returncode != 0:
+        sys.exit(f"systemd-run failed: {r.stderr.strip()}")
+
+    url = f"http://127.0.0.1:{port}/mcp"
+    for _ in range(20):
+        if http_status(url) == 406:
+            save_state(name, {"project_dir": str(project_dir), "port": port, "unit": unit})
+            print(f"broker up: {unit}.service on port {port} ({url})")
+            return
+        time.sleep(0.25)
+    sys.exit(f"broker did not come up as expected on {url}")
+
+
+def cmd_stop(args: argparse.Namespace) -> None:
+    name = sanitize_name(args.name or Path.cwd().name)
+    unit = unit_name(name)
+    r = systemctl("stop", f"{unit}.service")
+    if r.returncode != 0:
+        sys.exit(r.stderr.strip() or f"failed to stop {unit}.service")
+    systemctl("reset-failed", f"{unit}.service")
+    state_file(name).unlink(missing_ok=True)
+    print(f"stopped {unit}.service")
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    names = [sanitize_name(args.name)] if args.name else sorted(f.stem for f in STATE_DIR.glob("*.json")) if STATE_DIR.exists() else []
+    if not names:
+        print("no known brokers (nothing under", STATE_DIR, ")")
+        return
+    for name in names:
+        state = load_state(name)
+        unit = unit_name(name)
+        active = unit_active(unit)
+        if state:
+            code = http_status(f"http://127.0.0.1:{state['port']}/mcp")
+            reachable = "reachable" if code == 406 else f"unreachable (http {code})"
+            print(f"{name}: {unit}.service {'active' if active else 'inactive'}, port {state['port']}, {reachable}, project {state['project_dir']}")
+        else:
+            print(f"{name}: {unit}.service {'active' if active else 'inactive'} (no state file)")
+
+
+def resolve_base_url(args: argparse.Namespace) -> str:
+    if args.url:
+        return args.url
+    name = sanitize_name(args.name or Path.cwd().name)
+    state = load_state(name)
+    if not state:
+        sys.exit(f"no recorded state for '{name}' — pass --name/--url explicitly, or start it first")
+    return f"http://127.0.0.1:{state['port']}/mcp"
+
+
+def cmd_call(args: argparse.Namespace) -> None:
+    base = resolve_base_url(args)
+    session_id = mcp_session(base)
+    params = json.loads(args.params) if args.params else {}
+    status, _, payload = mcp_rpc(base, args.method, params, session_id)
+    print(json.dumps({"status": status, "result": payload}, indent=2))
+
+
+def cmd_verify(args: argparse.Namespace) -> None:
+    base = resolve_base_url(args)
+    session_id = mcp_session(base)
+    if not session_id:
+        sys.exit(f"could not establish an MCP session with {base}")
+
+    checks = []
+
+    status, _, payload = mcp_rpc(base, "tools/call", {"name": "git_status", "arguments": {}}, session_id)
+    checks.append(("git_status succeeds", status == 200 and not is_tool_error(payload), payload))
+
+    for label, tool, tool_args in [
+        ("git_push rejects --force branch", "git_push", {"branch": "--force"}),
+        ("git_add rejects path escape", "git_add", {"paths": ["../x"]}),
+        ("git_fetch rejects unknown remote", "git_fetch", {"remote": "__unknown__"}),
+    ]:
+        status, _, payload = mcp_rpc(base, "tools/call", {"name": tool, "arguments": tool_args}, session_id)
+        checks.append((label, is_tool_error(payload), payload))
+
+    all_ok = True
+    for label, ok, payload in checks:
+        print(f"[{'PASS' if ok else 'FAIL'}] {label}")
+        if not ok:
+            all_ok = False
+            print(f"       {json.dumps(payload)[:300]}")
+    sys.exit(0 if all_ok else 1)
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__)
+    sub = p.add_subparsers(dest="command", required=True)
+
+    s = sub.add_parser("start", help="start the broker for a project")
+    s.add_argument("project_dir", nargs="?", help="defaults to the current directory")
+    s.add_argument("--name", help="defaults to the project directory's basename")
+    s.add_argument("--port", type=int, help="defaults to 3015, or the next free port after it")
+    s.add_argument("--force", action="store_true", help="restart if already running")
+    s.set_defaults(func=cmd_start)
+
+    s = sub.add_parser("stop", help="stop a running broker")
+    s.add_argument("name", nargs="?", help="defaults to the current directory's basename")
+    s.set_defaults(func=cmd_stop)
+
+    s = sub.add_parser("status", help="show known brokers, or one by name")
+    s.add_argument("name", nargs="?")
+    s.set_defaults(func=cmd_status)
+
+    s = sub.add_parser("call", help="call one MCP tool/method and print the result")
+    s.add_argument("method", help='e.g. "tools/list" or "tools/call"')
+    s.add_argument("params", nargs="?", help="JSON params, e.g. '{\"name\":\"git_status\",\"arguments\":{}}'")
+    s.add_argument("--name", help="look up the broker's port from state (defaults to the current directory's basename)")
+    s.add_argument("--url", help="explicit MCP base URL, e.g. http://127.0.0.1:3015/mcp")
+    s.set_defaults(func=cmd_call)
+
+    s = sub.add_parser("verify", help="run git_status plus the standard negative checks")
+    s.add_argument("--name", help="look up the broker's port from state (defaults to the current directory's basename)")
+    s.add_argument("--url", help="explicit MCP base URL, e.g. http://127.0.0.1:3015/mcp")
+    s.set_defaults(func=cmd_verify)
+
+    args = p.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
